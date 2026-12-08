@@ -48,6 +48,11 @@ func GetRedis() *redis.Client {
 	return redisClient
 }
 
+// GetRedisOrNil 获取 Redis 实例，未初始化时返回 nil（供可选能力降级，避免 panic）
+func GetRedisOrNil() *redis.Client {
+	return redisClient
+}
+
 // CloseRedis 关闭 Redis 连接
 func CloseRedis() error {
 	if redisClient != nil {

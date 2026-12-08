@@ -77,6 +77,7 @@ import { resolveToolApproval } from '@/api/mcp-service'
 import { resolveEmbedToolApproval } from '@/api/embed'
 
 const props = defineProps<{
+  sessionId?: string
   pendingId: string
   serviceName: string
   mcpToolName: string
@@ -229,7 +230,7 @@ const submit = async (decision: 'approve' | 'reject') => {
           reason: decision === 'reject' ? t('agentStream.toolApproval.userRejected') : undefined,
         },
       )
-      : resolveToolApproval(props.pendingId, {
+      : resolveToolApproval(props.sessionId || '', props.pendingId, {
         decision,
         modified_args: decision === 'approve' ? modified : undefined,
         reason: decision === 'reject' ? t('agentStream.toolApproval.userRejected') : undefined,

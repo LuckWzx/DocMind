@@ -42,6 +42,10 @@ func (r *messageRepository) FindByID(id uint) (*entity.Message, error) {
 	return &msg, nil
 }
 
+func (r *messageRepository) Update(message *entity.Message) error {
+	return r.db.Save(message).Error
+}
+
 func (r *messageRepository) ListBySession(sessionID uint, limit int, beforeTime *time.Time) ([]*entity.Message, error) {
 	var messages []*entity.Message
 	query := r.db.Where("session_id = ?", sessionID)

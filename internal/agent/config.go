@@ -85,6 +85,8 @@ func (c *EngineConfig) BuildAgentConfig(ctx context.Context, factory *llm.ChatMo
 		}
 		handlers = append(handlers, skillHandler)
 	}
+	// 危险工具人工审批：挂 approval middleware（HITL，StatefulInterrupt 两阶段）
+	handlers = append(handlers, NewApprovalMiddleware(DefaultDangerPolicy()))
 	return &adk.ChatModelAgentConfig{
 		Name:          c.Name,
 		Description:   c.Description,

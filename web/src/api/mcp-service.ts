@@ -215,10 +215,11 @@ export async function revokeMCPOAuthToken(serviceId: string): Promise<void> {
 }
 
 export async function resolveToolApproval(
+  sessionId: string,
   pendingId: string,
   body: { decision: 'approve' | 'reject'; modified_args?: Record<string, unknown>; reason?: string }
 ): Promise<void> {
-  await post(`/api/v1/agent/tool-approvals/${encodeURIComponent(pendingId)}`, body)
+  await post(`/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/tool-approvals/${encodeURIComponent(pendingId)}`, body)
 }
 
 // Resume an agent run that paused on an in-conversation MCP OAuth prompt.

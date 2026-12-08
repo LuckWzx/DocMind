@@ -32,6 +32,8 @@ type MessageRepository interface {
 	Create(message *entity.Message) error
 	BatchCreate(messages []*entity.Message) error
 	FindByID(id uint) (*entity.Message, error)
+	// Update 更新消息（续写/回填 checkpoint 等场景的部分字段更新）
+	Update(message *entity.Message) error
 	ListBySession(sessionID uint, limit int, beforeTime *time.Time) ([]*entity.Message, error)
 	// ListAfterID 加载 ID 大于 afterID 的消息（增量加载：短期记忆压缩边界之后的消息）
 	ListAfterID(sessionID uint, afterID uint, limit int) ([]*entity.Message, error)

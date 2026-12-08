@@ -9,13 +9,14 @@ package agent
 type AgentState string
 
 const (
-	StateInit       AgentState = "init"
-	StateThinking   AgentState = "thinking"
-	StateSearching  AgentState = "searching"
-	StateGenerating AgentState = "generating"
-	StateCompleted  AgentState = "completed"
-	StateCancelled  AgentState = "cancelled"
-	StateFailed     AgentState = "failed"
+	StateInit        AgentState = "init"
+	StateThinking    AgentState = "thinking"
+	StateSearching   AgentState = "searching"
+	StateGenerating  AgentState = "generating"
+	StateInterrupted AgentState = "interrupted" // 软暂停：等待人工审批/续跑（SSE 保持打开）
+	StateCompleted   AgentState = "completed"
+	StateCancelled   AgentState = "cancelled"
+	StateFailed      AgentState = "failed"
 )
 
 // stateMachine Agent 状态机（单请求内线性推进，非法转换忽略并保持原状态）
@@ -52,10 +53,14 @@ func (m *stateMachine) canTransition(next AgentState) bool {
 	case StateInit:
 		return next == StateThinking
 	case StateThinking:
-		return next == StateSearching || next == StateGenerating ||
+		return next == StateSearching || next == StateGenerating || next == StateInterrupted ||
 			next == StateCompleted || next == StateCancelled || next == StateFailed
 	case StateSearching:
-		return next == StateThinking || next == StateGenerating ||
+		return next == StateThinking || next == StateGenerating || next == StateInterrupted ||
+			next == StateCompleted || next == StateCancelled || next == StateFailed
+	case StateInterrupted:
+		// 续跑后回到工具/生成循环，或终态
+		return next == StateThinking || next == StateSearching || next == StateGenerating ||
 			next == StateCompleted || next == StateCancelled || next == StateFailed
 	case StateGenerating:
 		return next == StateCompleted || next == StateCancelled || next == StateFailed

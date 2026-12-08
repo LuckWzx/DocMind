@@ -193,27 +193,27 @@ func (a *App) initDatabase() error {
 	// 自动迁移数据库表
 	logger.Info("开始数据库迁移...")
 	if err := a.pgDB.AutoMigrate(
-	//&entity.KnowledgeBase{},
-	//&entity.Knowledge{},
-	//&entity.Chunk{},
-	//&entity.Tag{},
-	//&entity.FAQ{},
-	//&entity.VectorStore{},
-	//&entity.ChunkVector{},
-	//&entity.Model{},
-	//&entity.Session{},
-	//&entity.Message{},
-	//&entity.Agent{},
-	//&entity.AgentOverride{},
-	// 短期记忆增量摘要表（会话摘要持久化，见 internal/memory 增量压缩设计）
-	//&entity.SessionSummary{},
-	//// 模型上下文大小缺失记录表（待补足内置映射表的模型清单）
-	//&entity.ModelContextWindowMissing{},
-	// 网页搜索提供方表（用户隔离，Agent web_search 工具配置）
-	//&entity.WebSearchProvider{},
-	// MCP 服务与工具审批表（外接 MCP：服务注册 + 按工具的人工审批偏好）
-	//&entity.MCPService{},
-	//&entity.MCPToolApproval{},
+		&entity.KnowledgeBase{},
+		&entity.Knowledge{},
+		&entity.Chunk{},
+		&entity.Tag{},
+		&entity.FAQ{},
+		&entity.VectorStore{},
+		&entity.ChunkVector{},
+		&entity.Model{},
+		&entity.Session{},
+		&entity.Message{},
+		&entity.Agent{},
+		&entity.AgentOverride{},
+		//短期记忆增量摘要表（会话摘要持久化，见 internal/memory 增量压缩设计）
+		&entity.SessionSummary{},
+		// 模型上下文大小缺失记录表（待补足内置映射表的模型清单）
+		&entity.ModelContextWindowMissing{},
+		//网页搜索提供方表（用户隔离，Agent web_search 工具配置）
+		&entity.WebSearchProvider{},
+		//MCP 服务与工具审批表（外接 MCP：服务注册 + 按工具的人工审批偏好）
+		&entity.MCPService{},
+		&entity.MCPToolApproval{},
 	); err != nil {
 		logger.Warn("数据库迁移警告", zap.Error(err))
 		// 保留迁移失败信息，供系统信息接口展示排障横幅

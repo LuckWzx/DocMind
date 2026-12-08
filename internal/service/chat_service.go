@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"docmind/internal/agent"
+	"docmind/internal/agent/checkpoint"
 	"docmind/internal/agent/tools"
 	"docmind/internal/llm"
 	"docmind/internal/mcp"
@@ -404,24 +405,11 @@ func (s *chatService) AgentChat(ctx context.Context, sessionID uint, userID uint
 		webSearchEnabled: req.WebSearchEnabled,
 	}))
 
-	// 4. 工具集：Registry 按 Agent 配置构建（AllowedTools 白名单 + kb_search 引用收集器 + MCP 工具挂载）
-	registry := tools.NewRegistry(s.pipelineDeps, s.mcpRepo, s.mcpApprovalRepo, s.mcpManager, s.webSearchSvc, s.knowledgeRepo, s.sb)
-	builtTools, collector, err := registry.Build(agt, userID)
+	// 4. 构建工具集 + 引擎（Registry 白名单 + kb_search 引用收集器 + MCP 工具挂载 → ADK ChatModelAgent）
+	eng, collector, err := s.buildAgentRunner(ctx, agt, userID)
 	if err != nil {
-		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "构建 Agent 工具集失败", err)
+		return nil, err
 	}
-
-	// 5. 引擎构建：配置映射 → ADK ChatModelAgent（技能系统随 SkillsSelectionMode 挂载）
-	engineCfg := agent.NewEngineConfig(agt)
-	adkCfg, err := engineCfg.BuildAgentConfig(ctx, s.modelFactory, builtTools)
-	if err != nil {
-		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "构建 Agent 配置失败", err)
-	}
-	chatModelAgent, err := adk.NewChatModelAgent(ctx, adkCfg)
-	if err != nil {
-		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "创建 Agent 失败", err)
-	}
-	eng := agent.NewEngine(chatModelAgent, true)
 
 	// 6. 短期记忆上下文：跨请求增量压缩（摘要 + 边界后的增量消息）。
 	// 无摘要时全量加载历史（上限 500 条），让 Token/轮数自然累积触发压缩；
@@ -479,16 +467,225 @@ func (s *chatService) AgentChat(ctx context.Context, sessionID uint, userID uint
 	}
 
 	// 7. 运行引擎，返回事件流（controller 消费并映射 SSE 事件）
+	cpID := agent.GenCheckPointID(userID, sessionID, userMsg.ID)
 	stream, err := eng.Run(ctx, &agent.RunRequest{
-		SessionID: sessionID,
-		UserID:    userID,
-		Messages:  messages,
-		Agent:     agt,
+		SessionID:    sessionID,
+		UserID:       userID,
+		CheckPointID: cpID,
+		Messages:     messages,
+		Agent:        agt,
 	})
 	if err != nil {
 		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "Agent 运行失败", err)
 	}
-	return &AgentChatResponse{Stream: stream, Collector: collector}, nil
+	return &AgentChatResponse{Stream: stream, Collector: collector, CheckPointID: cpID, Query: req.Query}, nil
+}
+
+// buildAgentRunner 构建 Agent 工具集 + 引擎（AgentChat / ContinueMessage / RegenerateMessage 共用）。
+// 返回引擎与 kb_search 引用收集器；引擎内部挂载 Redis CheckPointStore + 审批中间件。
+func (s *chatService) buildAgentRunner(ctx context.Context, agt *entity.Agent, userID uint) (*agent.Engine, *tools.ResultCollector, error) {
+	registry := tools.NewRegistry(s.pipelineDeps, s.mcpRepo, s.mcpApprovalRepo, s.mcpManager, s.webSearchSvc, s.knowledgeRepo, s.sb)
+	builtTools, collector, err := registry.Build(agt, userID)
+	if err != nil {
+		return nil, nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "构建 Agent 工具集失败", err)
+	}
+	engineCfg := agent.NewEngineConfig(agt)
+	adkCfg, err := engineCfg.BuildAgentConfig(ctx, s.modelFactory, builtTools)
+	if err != nil {
+		return nil, nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "构建 Agent 配置失败", err)
+	}
+	chatModelAgent, err := adk.NewChatModelAgent(ctx, adkCfg)
+	if err != nil {
+		return nil, nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "创建 Agent 失败", err)
+	}
+	return agent.NewEngine(chatModelAgent, true, checkpoint.NewRedisCheckPointStore()), collector, nil
+}
+
+// continuePrompt 继续生成的合成指令：提示模型接着半截内容续写、不重复已生成部分。
+const continuePrompt = "请接着上面未完成的回答继续生成，不要重复已经生成的内容。"
+
+// ContinueMessage 继续生成：对一条未完成（被停止）的助手消息续写。
+// 策略：停止属硬取消（非 HITL 中断），Eino 的 ResumeWithParams 仅服务于中断续跑，
+// 故此处采用「上下文重建」兜底：加载历史至该助手消息对应的用户提问 → 追加半截内容（assistant）
+// → 追加合成续写指令（user）→ 新 cpID 重跑。结果由 controller 追加到同一消息（AppendToMsgID）。
+func (s *chatService) ContinueMessage(ctx context.Context, userID uint, msgID uint) (*AgentChatResponse, error) {
+	// 1. 加载目标助手消息（须未完成且属于该会话）
+	msg, err := s.messageRepo.FindByID(msgID)
+	if err != nil {
+		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "加载消息失败", err)
+	}
+	if msg == nil {
+		return nil, bizerrors.New(bizerrors.CodeResourceNotFound, "消息不存在")
+	}
+	if msg.Role != "assistant" {
+		return nil, bizerrors.New(bizerrors.CodeBadRequest, "仅助手消息支持继续生成")
+	}
+	if msg.IsCompleted {
+		return nil, bizerrors.New(bizerrors.CodeBadRequest, "该消息已完成，无需继续生成")
+	}
+	sessionID := msg.SessionID
+
+	// 2. 校验会话归属
+	session, err := s.sessionRepo.FindByID(sessionID)
+	if err != nil || session == nil {
+		return nil, bizerrors.New(bizerrors.CodeResourceNotFound, "会话不存在")
+	}
+	if session.UserID != userID {
+		return nil, bizerrors.New(bizerrors.CodeForbidden, "无权访问该会话")
+	}
+
+	// 3. 定位对应的用户提问
+	userMsg, err := s.loadPrecedingUserMsg(sessionID, msgID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 4. 解析 Agent + 构建引擎
+	agt, err := s.resolveAgentForChat(ctx, session, userID)
+	if err != nil {
+		return nil, err
+	}
+	eng, collector, err := s.buildAgentRunner(ctx, agt, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 5. 上下文重建：历史至用户提问 + 半截内容 + 合成续写指令
+	messages, err := s.buildRebuildContext(sessionID, userMsg.ID)
+	if err != nil {
+		return nil, err
+	}
+	if half := strings.TrimSpace(msg.Content); half != "" {
+		messages = append(messages, &einoschema.Message{Role: einoschema.Assistant, Content: half})
+	}
+	messages = append(messages, &einoschema.Message{Role: einoschema.User, Content: continuePrompt})
+
+	// 6. 新断点 ID（续写为一次性运行，避免与原始运行 cpID 冲突）
+	cpID := newUniqueCheckPointID(userID, sessionID, msgID)
+	stream, err := eng.Run(ctx, &agent.RunRequest{
+		SessionID:    sessionID,
+		UserID:       userID,
+		CheckPointID: cpID,
+		Messages:     messages,
+		Agent:        agt,
+	})
+	if err != nil {
+		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "Agent 运行失败", err)
+	}
+	return &AgentChatResponse{
+		Stream:        stream,
+		Collector:     collector,
+		CheckPointID:  cpID,
+		Query:         userMsg.Content,
+		AppendToMsgID: msgID,
+	}, nil
+}
+
+// RegenerateMessage 重新生成：定位该助手消息对应的用户提问，新建助手消息重跑整条。
+func (s *chatService) RegenerateMessage(ctx context.Context, userID uint, msgID uint) (*AgentChatResponse, error) {
+	// 1. 加载目标助手消息并定位对应提问
+	msg, err := s.messageRepo.FindByID(msgID)
+	if err != nil {
+		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "加载消息失败", err)
+	}
+	if msg == nil {
+		return nil, bizerrors.New(bizerrors.CodeResourceNotFound, "消息不存在")
+	}
+	if msg.Role != "assistant" {
+		return nil, bizerrors.New(bizerrors.CodeBadRequest, "仅助手消息支持重新生成")
+	}
+	sessionID := msg.SessionID
+
+	// 2. 校验会话归属
+	session, err := s.sessionRepo.FindByID(sessionID)
+	if err != nil || session == nil {
+		return nil, bizerrors.New(bizerrors.CodeResourceNotFound, "会话不存在")
+	}
+	if session.UserID != userID {
+		return nil, bizerrors.New(bizerrors.CodeForbidden, "无权访问该会话")
+	}
+
+	userMsg, err := s.loadPrecedingUserMsg(sessionID, msgID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. 解析 Agent + 构建引擎
+	agt, err := s.resolveAgentForChat(ctx, session, userID)
+	if err != nil {
+		return nil, err
+	}
+	eng, collector, err := s.buildAgentRunner(ctx, agt, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 4. 上下文重建：历史至用户提问为止（重跑该提问，不含旧回答）
+	messages, err := s.buildRebuildContext(sessionID, userMsg.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 5. 新断点 ID + 新助手消息（ParentMsgID 指向被重生成的原助手消息）
+	cpID := newUniqueCheckPointID(userID, sessionID, msgID)
+	stream, err := eng.Run(ctx, &agent.RunRequest{
+		SessionID:    sessionID,
+		UserID:       userID,
+		CheckPointID: cpID,
+		Messages:     messages,
+		Agent:        agt,
+	})
+	if err != nil {
+		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "Agent 运行失败", err)
+	}
+	parentID := msgID
+	return &AgentChatResponse{
+		Stream:       stream,
+		Collector:    collector,
+		CheckPointID: cpID,
+		Query:        userMsg.Content,
+		ParentMsgID:  &parentID,
+	}, nil
+}
+
+// loadPrecedingUserMsg 定位目标助手消息对应的用户提问：最近一条 ID 小于助手消息 ID 的 user 消息。
+func (s *chatService) loadPrecedingUserMsg(sessionID uint, assistantMsgID uint) (*entity.Message, error) {
+	msgs, err := s.messageRepo.ListBySession(sessionID, maxIncrementalMessages, nil)
+	if err != nil {
+		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "加载会话消息失败", err)
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" && msgs[i].ID < assistantMsgID {
+			return msgs[i], nil
+		}
+	}
+	return nil, bizerrors.New(bizerrors.CodeResourceNotFound, "未找到对应的用户提问")
+}
+
+// buildRebuildContext 构建「到目标用户提问为止」的历史上下文（不含其后的助手回答）。
+// 用于继续/重新生成：重建该提问发生时的对话上下文。
+func (s *chatService) buildRebuildContext(sessionID uint, userMsgID uint) ([]*einoschema.Message, error) {
+	msgs, err := s.messageRepo.ListBySession(sessionID, maxIncrementalMessages, nil)
+	if err != nil {
+		return nil, bizerrors.NewWithErr(bizerrors.CodeInternalError, "加载会话消息失败", err)
+	}
+	out := make([]*einoschema.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.ID > userMsgID {
+			break // 只取到目标用户提问为止（含该提问）
+		}
+		if strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		out = append(out, toSchemaMessage(m))
+	}
+	return out, nil
+}
+
+// newUniqueCheckPointID 生成一次性运行的唯一断点 ID（继续/重新生成用），
+// 在 GenCheckPointID 稳定三元组后追加纳秒时间戳，避免与原始运行断点冲突。
+func newUniqueCheckPointID(userID, sessionID, msgID uint) string {
+	return fmt.Sprintf("%s:%d", agent.GenCheckPointID(userID, sessionID, msgID), time.Now().UnixNano())
 }
 
 // syncSessionModeState 回写会话的对话模式状态：AgentID（非空时）+ AgentEnabled + LastRequestState 快照。
@@ -833,6 +1030,26 @@ func (s *chatService) GetSession(ctx context.Context, sessionID uint, userID uin
 	return session, nil
 }
 
+// ResolveMessageSession 由消息 ID 解析所属会话 ID（校验归属）。
+// 供 continue/regenerate 在 SSE 流建立前确定会话（runRegistry/stats/title 依赖 sessionID）。
+func (s *chatService) ResolveMessageSession(ctx context.Context, msgID uint, userID uint) (uint, error) {
+	msg, err := s.messageRepo.FindByID(msgID)
+	if err != nil {
+		return 0, bizerrors.NewWithErr(bizerrors.CodeInternalError, "加载消息失败", err)
+	}
+	if msg == nil {
+		return 0, bizerrors.New(bizerrors.CodeResourceNotFound, "消息不存在")
+	}
+	session, err := s.sessionRepo.FindByID(msg.SessionID)
+	if err != nil || session == nil {
+		return 0, bizerrors.New(bizerrors.CodeResourceNotFound, "会话不存在")
+	}
+	if session.UserID != userID {
+		return 0, bizerrors.New(bizerrors.CodeForbidden, "无权访问该会话")
+	}
+	return msg.SessionID, nil
+}
+
 // ListSessions 获取会话列表
 func (s *chatService) ListSessions(ctx context.Context, userID uint, source string, page, pageSize int) ([]*entity.Session, int64, error) {
 	return s.sessionRepo.ListByUser(userID, source, page, pageSize)
@@ -956,8 +1173,8 @@ func (s *chatService) LoadMessages(ctx context.Context, sessionID uint, userID u
 	return s.messageRepo.ListBySession(sessionID, limit, beforeTime)
 }
 
-// SaveAssistantMessage 保存助手回复
-func (s *chatService) SaveAssistantMessage(ctx context.Context, sessionID uint, content string, references []entity.Reference, agentSteps entity.AgentSteps, isCompleted bool, agentDurationMs int64, isFallback bool) error {
+// SaveAssistantMessage 保存助手回复（新建），返回持久化后的消息实体（含自增 ID，供回填 checkpoint）
+func (s *chatService) SaveAssistantMessage(ctx context.Context, sessionID uint, content string, references []entity.Reference, agentSteps entity.AgentSteps, isCompleted bool, agentDurationMs int64, isFallback bool, checkpointID string, parentMsgID *uint) (*entity.Message, error) {
 	// 将 References 转换为 JSON 格式以便存储
 	var refsJSON *entity.ReferenceJSONs
 	if len(references) > 0 {
@@ -990,12 +1207,60 @@ func (s *chatService) SaveAssistantMessage(ctx context.Context, sessionID uint, 
 		IsCompleted:         isCompleted,
 		AgentDurationMs:     agentDurationMs,
 		IsFallback:          isFallback,
+		CheckpointID:        checkpointID,
+		ParentMessageID:     parentMsgID,
 	}
 	if err := s.messageRepo.Create(msg); err != nil {
-		return err
+		return nil, err
 	}
 	s.sessionRepo.TouchAfterMessage(sessionID, content)
-	return nil
+	return msg, nil
+}
+
+// AppendAssistantMessage 续写助手消息（继续生成）：将 appended 追加到指定消息正文并更新完成状态/断点。
+// 不新增消息、不递增会话消息数（同一气泡续写）。
+func (s *chatService) AppendAssistantMessage(ctx context.Context, msgID uint, appended string, references []entity.Reference, agentSteps entity.AgentSteps, isCompleted bool, agentDurationMs int64, isFallback bool, checkpointID string) (*entity.Message, error) {
+	msg, err := s.messageRepo.FindByID(msgID)
+	if err != nil {
+		return nil, err
+	}
+	if msg == nil {
+		return nil, bizerrors.New(bizerrors.CodeResourceNotFound, "助手消息不存在")
+	}
+	if appended != "" {
+		msg.Content += appended
+		msg.RenderedContent = msg.Content
+	}
+	// 合并引用：续写轮的引用追加到已有引用（去重交给前端，这里简单追加）
+	if len(references) > 0 {
+		msg.KnowledgeReferences = append(msg.KnowledgeReferences, references...)
+		var refsJSON entity.ReferenceJSONs
+		for _, r := range msg.KnowledgeReferences {
+			refsJSON = append(refsJSON, entity.ReferenceJSON{
+				ChunkID:        r.ChunkID,
+				Content:        r.Content,
+				Score:          r.Score,
+				KnowledgeID:    r.KnowledgeID,
+				KnowledgeTitle: r.KnowledgeTitle,
+			})
+		}
+		msg.ReferencesJSON = &refsJSON
+	}
+	if len(agentSteps) > 0 {
+		msg.AgentSteps = append(msg.AgentSteps, agentSteps...)
+	}
+	msg.IsCompleted = isCompleted
+	msg.AgentDurationMs += agentDurationMs
+	if isFallback {
+		msg.IsFallback = true
+	}
+	if checkpointID != "" {
+		msg.CheckpointID = checkpointID
+	}
+	if err := s.messageRepo.Update(msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
 }
 
 // buildSessionTitle 由用户首条消息生成会话标题，截断规则与 GenerateTitle 接口保持一致。

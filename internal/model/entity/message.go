@@ -183,6 +183,12 @@ type Message struct {
 	AgentDurationMs int64      `gorm:"type:bigint;column:agent_duration_ms;default:0" json:"agent_duration_ms,omitempty"`
 	IsFallback      bool       `gorm:"type:boolean;column:is_fallback;default:false" json:"is_fallback,omitempty"`
 
+	// 中断 / 继续生成字段（阶段4）
+	// CheckpointID 本次运行的 Eino 断点 ID（停止后「继续生成」复用；跨请求可重建）
+	CheckpointID string `gorm:"column:checkpoint_id;type:varchar(128);index" json:"checkpoint_id,omitempty"`
+	// ParentMessageID 重新生成时的父消息 ID（新助手消息指向被重生成的原助手消息，便于关联）
+	ParentMessageID *uint `gorm:"column:parent_message_id;type:bigint" json:"parent_message_id,omitempty"`
+
 	// 关联（不存入数据库）
 	Session Session `gorm:"foreignKey:SessionID" json:"-"`
 }

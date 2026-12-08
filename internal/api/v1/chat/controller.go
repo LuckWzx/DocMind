@@ -40,17 +40,20 @@ type Controller struct {
 	memorySvc longterm.MemoryService
 	// runRegistry 运行任务注册表（停止 API 按会话定位并取消进行中的流）
 	runRegistry *RunRegistry
+	// interruptBroker 审批中断注册表（危险工具 HITL：interruptID → 暂停中的事件流）
+	interruptBroker *agent.InterruptBroker
 }
 
 // NewController 创建 Chat 控制器
 func NewController(chatService service.ChatService, sseRegistry *sse.Registry, redis *redis.Client, sseCfg config.SSEConfig, memorySvc longterm.MemoryService, runRegistry *RunRegistry) *Controller {
 	return &Controller{
-		chatService: chatService,
-		sseRegistry: sseRegistry,
-		redis:       redis,
-		sseCfg:      sseCfg,
-		memorySvc:   memorySvc,
-		runRegistry: runRegistry,
+		chatService:     chatService,
+		sseRegistry:     sseRegistry,
+		redis:           redis,
+		sseCfg:          sseCfg,
+		memorySvc:       memorySvc,
+		runRegistry:     runRegistry,
+		interruptBroker: agent.NewInterruptBroker(),
 	}
 }
 
@@ -71,6 +74,17 @@ type sseEvent struct {
 	Duration     int64                       `json:"duration,omitempty"`     // 工具调用耗时（毫秒，agent_step 事件用）
 	State        string                      `json:"state,omitempty"`        // 状态机状态（thinking/searching/generating/cancelled）
 	ToolArgs     string                      `json:"tool_args,omitempty"`    // 工具调用参数（JSON）
+	// 危险工具审批（HITL）事件字段
+	PendingID      string `json:"pending_id,omitempty"`      // 审批中断 ID（interruptID）
+	ServiceName    string `json:"service_name,omitempty"`    // 目标服务名（MCP 服务名或"本地沙箱"）
+	MCPToolName    string `json:"mcp_tool_name,omitempty"`   // 工具名（审批卡片展示）
+	ArgsJSON       string `json:"args_json,omitempty"`       // 工具入参 JSON
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"` // 审批超时（秒）
+	RequestedAt    int64  `json:"requested_at,omitempty"`    // 审批发起时间（Unix 秒）
+	Approved       bool   `json:"approved,omitempty"`        // 审批是否通过（resolved 事件）
+	ResolveReason  string `json:"reason,omitempty"`          // 拒绝原因（resolved 事件）
+	// AssistantMessageID 助手消息 DB ID（complete / 停止收尾事件携带，供前端「继续/重新生成」定位消息）
+	AssistantMessageID string `json:"assistant_message_id,omitempty"`
 }
 
 type reference struct {
@@ -231,6 +245,64 @@ func (ctrl *Controller) StopSession(c *gin.Context) {
 		zap.Bool("stopped", stopped),
 	)
 	response.Success(c, gin.H{"stopped": stopped})
+}
+
+// ResolveToolApproval 处理危险工具审批裁决（HITL 续跑）。
+// approve：注入续跑信号并执行工具（可带用户修改后的入参）；reject：续跑并告知工具已拒绝。
+// 幂等：pendingId 已恢复/过期时 resolved=false 但仍返回成功，前端据此无需重试。
+func (ctrl *Controller) ResolveToolApproval(c *gin.Context) {
+	userID := middleware.GetUserID(c)
+	sessionID, ok := parseSessionID(c)
+	if !ok {
+		return
+	}
+	pendingID := c.Param("pendingId")
+	if pendingID == "" {
+		response.BadRequest(c, "缺少审批 ID")
+		return
+	}
+
+	var req struct {
+		Decision     string          `json:"decision"`
+		ModifiedArgs json.RawMessage `json:"modified_args"`
+		Reason       string          `json:"reason"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	if req.Decision != "approve" && req.Decision != "reject" {
+		response.BadRequest(c, "decision 必须为 approve 或 reject")
+		return
+	}
+
+	// 会话归属校验：仅会话所有者可裁决该会话内的审批（防御纵深，pendingId 本身为不可猜 UUID）
+	if _, err := ctrl.chatService.GetSession(c.Request.Context(), sessionID, userID); err != nil {
+		response.BizError(c, err)
+		return
+	}
+
+	result := &agent.ApprovalResult{
+		Approved: req.Decision == "approve",
+		Reason:   req.Reason,
+	}
+	if req.Decision == "approve" && len(req.ModifiedArgs) > 0 {
+		result.ModifiedArgs = string(req.ModifiedArgs)
+	}
+
+	resolved, err := ctrl.interruptBroker.Resolve(c.Request.Context(), pendingID, result)
+	if err != nil {
+		response.BizError(c, err)
+		return
+	}
+	logger.Info("ResolveToolApproval",
+		zap.Uint("user_id", userID),
+		zap.Uint("session_id", sessionID),
+		zap.String("pending_id", pendingID),
+		zap.String("decision", req.Decision),
+		zap.Bool("resolved", resolved),
+	)
+	response.Success(c, gin.H{"resolved": resolved})
 }
 
 // ClearSessionMessages 清空消息
@@ -639,9 +711,9 @@ streamDone:
 
 // AgentChat 智能推理对话（AgentMode=smart-reasoning，规划 3.2.7）
 // 消费引擎统一事件流并映射为 SSE 事件：state / agent_step / answer / error / complete
-// 复用 KnowledgeChat 的 SSE 连接护栏：body 限制、心跳、注册表、总超时、首事件超时、生命周期统计
+// 复用 streamAgent 的 SSE 连接护栏：body 限制、心跳、注册表、总超时、首事件超时、生命周期统计
 func (ctrl *Controller) AgentChat(c *gin.Context) {
-	// 1. 请求体大小限制（护栏：防止超大请求拖垮服务，与 KnowledgeChat 一致）
+	// 请求体大小限制（护栏：防止超大请求拖垮服务，与 KnowledgeChat 一致）
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, ctrl.sseCfg.MaxBodyBytes)
 
 	userID := middleware.GetUserID(c)
@@ -665,32 +737,40 @@ func (ctrl *Controller) AgentChat(c *gin.Context) {
 		return
 	}
 
-	// 2. 请求 ID：贯穿日志与事件 ID（前端已带 X-Request-ID，缺失时后端生成）
+	ctrl.streamAgent(c, sessionID, userID, func(ctx context.Context) (*service.AgentChatResponse, error) {
+		return ctrl.chatService.AgentChat(ctx, sessionID, userID, &req)
+	})
+}
+
+// streamAgent 建立 SSE 连接并消费 Agent 事件流（AgentChat / ContinueMessage / RegenerateMessage 共用）。
+// invoke 负责构建事件流（首次运行 / 继续 / 重新生成）；连接护栏、事件映射、落库、标题、完成事件在此统一处理。
+func (ctrl *Controller) streamAgent(c *gin.Context, sessionID, userID uint, invoke func(ctx context.Context) (*service.AgentChatResponse, error)) {
+	// 1. 请求 ID：贯穿日志与事件 ID（前端已带 X-Request-ID，缺失时后端生成）
 	requestID := c.GetHeader("X-Request-ID")
 	if requestID == "" {
 		requestID = genRequestID()
 	}
 
-	// 3. 设置 SSE 响应头
+	// 2. 设置 SSE 响应头
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	// 4. 协议 Writer：事件 ID 自增 + 心跳；注册到全局表（优雅关闭广播用）
+	// 3. 协议 Writer：事件 ID 自增 + 心跳；注册到全局表（优雅关闭广播用）
 	sw := sse.NewWriter(c.Writer, requestID)
 	sw.StartHeartbeat(c.Request.Context(), ctrl.sseCfg.HeartbeatInterval)
 	defer sw.StopHeartbeat()
 	ctrl.sseRegistry.Add(sw)
 	defer ctrl.sseRegistry.Remove(sw)
 
-	// 5. 生命周期统计与日志
+	// 4. 生命周期统计与日志
 	stats := newSSEStats(requestID, userID, sessionID)
 	stats.markOpen()
 	defer stats.close("done") // 正常路径在 complete 后显式 close；closed 幂等保证异常路径不重复
 
-	// 6. 总执行超时（覆盖整个 Agent 执行 + 事件消费）。
+	// 5. 总执行超时（覆盖整个 Agent 执行 + 事件消费）。
 	// WithCancelCause 包裹：stop 时 cancel(ErrUserStopped) 写入自定义取消原因，
 	// 用于区分"用户主动停止"（保存部分内容）与"客户端断开/总超时"（静默/报错）
 	baseCtx, baseCancel := context.WithTimeout(c.Request.Context(), ctrl.sseCfg.TotalTimeout)
@@ -698,12 +778,12 @@ func (ctrl *Controller) AgentChat(c *gin.Context) {
 	defer baseCancel()
 	defer cancel(context.Canceled)
 
-	// 6.1 注册运行任务（停止 API 按 userID:sessionID 取消本流；Remove 保证不泄漏）
+	// 5.1 注册运行任务（停止 API 按 userID:sessionID 取消本流；Remove 保证不泄漏）
 	ctrl.runRegistry.Register(runKey(userID, sessionID), cancel)
 	defer ctrl.runRegistry.Remove(runKey(userID, sessionID))
 
-	// 7. 调用 ChatService 获取引擎事件流
-	resp, err := ctrl.chatService.AgentChat(ctx, sessionID, userID, &req)
+	// 6. 构建引擎事件流
+	resp, err := invoke(ctx)
 	if err != nil {
 		sw.WriteError(sse.ErrorContract{
 			Code:      sse.ErrCodeInternal,
@@ -715,15 +795,18 @@ func (ctrl *Controller) AgentChat(c *gin.Context) {
 	}
 	// 工具资源清理（数据分析 DuckDB 会话等）：流消费结束（含超时/断连/错误路径）后统一释放
 	defer resp.Collector.Cleanup()
+	// 审批中断清理：流结束/取消后移除该流登记的全部中断，防止残留（幂等）
+	defer ctrl.interruptBroker.Clear(resp.Stream)
 
-	// 记录开始时间，用于计算 agent 执行时长
+	// 记录开始时间，用于计算 agent 执行时长；query 由服务回填（首次=req.Query，继续/重生成=原提问）
 	agentStartTime := time.Now()
+	query := resp.Query
 
-	// 8. 消费引擎事件流并映射 SSE 事件（规划 3.2.7 ②：一个 AgentEvent ≠ 一条 SSE，
+	// 7. 消费引擎事件流并映射 SSE 事件（规划 3.2.7 ②：一个 AgentEvent ≠ 一条 SSE，
 	// 引擎展开层已处理，此处按统一事件逐条转发）
 	var fullContent string
 
-	// 9. 首事件保护：第一个事件必须在窗口内到达（引擎首个事件通常为 thinking 状态）
+	// 8. 首事件保护：第一个事件必须在窗口内到达（引擎首个事件通常为 thinking 状态）
 	first := make(chan agentFirstResult, 1)
 	go func() {
 		ev, ok := resp.Stream.Next()
@@ -736,12 +819,12 @@ func (ctrl *Controller) AgentChat(c *gin.Context) {
 			// 静默终止，不推给前端弹错
 			if r.ev.Type == agent.EventError && ctx.Err() != nil {
 				if errors.Is(context.Cause(ctx), ErrUserStopped) {
-					ctrl.saveAgentAnswer(ctx, sessionID, userID, req.Query, fullContent, resp, agentStartTime)
+					ctrl.saveAndEmitAgentAnswer(sw, ctx, sessionID, userID, query, fullContent, resp, agentStartTime, false)
 				}
 				stats.close("abort")
 				return
 			}
-			emitAgentEvent(sw, r.ev, &fullContent)
+			emitAgentEvent(sw, r.ev, &fullContent, resp.Stream, ctrl.interruptBroker)
 			stats.markFirstToken()
 			stats.markEvent()
 		}
@@ -758,19 +841,19 @@ func (ctrl *Controller) AgentChat(c *gin.Context) {
 	case <-ctx.Done():
 		// 用户主动停止（保存已生成的部分内容）或客户端断开（静默）
 		if errors.Is(context.Cause(ctx), ErrUserStopped) {
-			ctrl.saveAgentAnswer(ctx, sessionID, userID, req.Query, fullContent, resp, agentStartTime)
+			ctrl.saveAndEmitAgentAnswer(sw, ctx, sessionID, userID, query, fullContent, resp, agentStartTime, false)
 		}
 		stats.close("abort")
 		return
 	}
 
-	// 10. 后续事件循环（ctx 取消即终止）
+	// 9. 后续事件循环（ctx 取消即终止）
 	for {
 		select {
 		case <-ctx.Done():
 			// 用户主动停止（保存已生成的部分内容）或客户端断开（静默）
 			if errors.Is(context.Cause(ctx), ErrUserStopped) {
-				ctrl.saveAgentAnswer(ctx, sessionID, userID, req.Query, fullContent, resp, agentStartTime)
+				ctrl.saveAndEmitAgentAnswer(sw, ctx, sessionID, userID, query, fullContent, resp, agentStartTime, false)
 			}
 			stats.close("abort")
 			return
@@ -783,12 +866,12 @@ func (ctrl *Controller) AgentChat(c *gin.Context) {
 		// 停止/断连/超时后引擎可能回吐 "context canceled" 错误事件：静默终止，不推给前端弹错
 		if ev.Type == agent.EventError && ctx.Err() != nil {
 			if errors.Is(context.Cause(ctx), ErrUserStopped) {
-				ctrl.saveAgentAnswer(ctx, sessionID, userID, req.Query, fullContent, resp, agentStartTime)
+				ctrl.saveAndEmitAgentAnswer(sw, ctx, sessionID, userID, query, fullContent, resp, agentStartTime, false)
 			}
 			stats.close("abort")
 			return
 		}
-		emitAgentEvent(sw, ev, &fullContent)
+		emitAgentEvent(sw, ev, &fullContent, resp.Stream, ctrl.interruptBroker)
 		stats.markEvent()
 	}
 
@@ -811,11 +894,11 @@ func (ctrl *Controller) AgentChat(c *gin.Context) {
 	}
 
 	// 保存助手消息（含引用 / agent_steps / 耗时 / 兜底标记；与用户主动停止共用同一落库逻辑）
-	ctrl.saveAgentAnswer(c.Request.Context(), sessionID, userID, req.Query, fullContent, resp, agentStartTime)
+	msgID := ctrl.saveAgentAnswer(c.Request.Context(), sessionID, userID, query, fullContent, resp, agentStartTime, true)
 
 	// 首条消息后自动生成会话标题并推送
-	if req.Query != "" {
-		if newTitle, err := ctrl.chatService.GenerateSessionTitle(c.Request.Context(), sessionID, userID, req.Query); err == nil && newTitle != "" && newTitle != "新对话" {
+	if query != "" {
+		if newTitle, err := ctrl.chatService.GenerateSessionTitle(c.Request.Context(), sessionID, userID, query); err == nil && newTitle != "" && newTitle != "新对话" {
 			sw.WriteMessage(sseEvent{
 				ResponseType: SSEEventSessionTitle,
 				Content:      newTitle,
@@ -824,14 +907,51 @@ func (ctrl *Controller) AgentChat(c *gin.Context) {
 		}
 	}
 
-	// 发送完成事件
+	// 发送完成事件（携带助手消息 DB ID，供前端「继续/重新生成」定位）
 	sw.WriteMessage(sseEvent{
-		ResponseType: SSEEventComplete,
-		Done:         true,
-		SessionID:    strconv.FormatUint(uint64(sessionID), 10),
-		Ts:           time.Now().UnixMilli(),
+		ResponseType:       SSEEventComplete,
+		Done:               true,
+		SessionID:          strconv.FormatUint(uint64(sessionID), 10),
+		AssistantMessageID: strconv.FormatUint(uint64(msgID), 10),
+		Ts:                 time.Now().UnixMilli(),
 	})
 	stats.close("done")
+}
+
+// ContinueMessage 继续生成：对一条被停止（未完成）的助手消息续写，结果追加到同一气泡。
+// 会话由消息推导（校验归属），无需前端传 sessionID；query 由服务从原提问回填。
+func (ctrl *Controller) ContinueMessage(c *gin.Context) {
+	userID := middleware.GetUserID(c)
+	msgID, ok := parseUintFromPath(c, "id")
+	if !ok {
+		return
+	}
+	// 流建立前解析会话归属（runRegistry/stats/标题依赖 sessionID）
+	sessionID, err := ctrl.chatService.ResolveMessageSession(c.Request.Context(), msgID, userID)
+	if err != nil {
+		response.BizError(c, err)
+		return
+	}
+	ctrl.streamAgent(c, sessionID, userID, func(ctx context.Context) (*service.AgentChatResponse, error) {
+		return ctrl.chatService.ContinueMessage(ctx, userID, msgID)
+	})
+}
+
+// RegenerateMessage 重新生成：定位该助手消息对应的用户提问，新建助手消息重跑整条。
+func (ctrl *Controller) RegenerateMessage(c *gin.Context) {
+	userID := middleware.GetUserID(c)
+	msgID, ok := parseUintFromPath(c, "id")
+	if !ok {
+		return
+	}
+	sessionID, err := ctrl.chatService.ResolveMessageSession(c.Request.Context(), msgID, userID)
+	if err != nil {
+		response.BizError(c, err)
+		return
+	}
+	ctrl.streamAgent(c, sessionID, userID, func(ctx context.Context) (*service.AgentChatResponse, error) {
+		return ctrl.chatService.RegenerateMessage(ctx, userID, msgID)
+	})
 }
 
 // agentFirstResult 首事件保护通道载荷（首事件必须超时窗口内到达，否则报超时）
@@ -840,9 +960,34 @@ type agentFirstResult struct {
 	ok bool
 }
 
-// emitAgentEvent 将引擎统一事件映射为 SSE 事件并写入协议 Writer（writeFrame 自带 Flush）
-func emitAgentEvent(sw *sse.Writer, ev *agent.OutputEvent, fullContent *string) {
+// toolApprovalTimeoutSeconds 危险工具审批超时（秒）。前端卡片据此展示倒计时，
+// 超时未裁决时由 StopSession/流超时统一兜底，不单独强制驳回。
+const toolApprovalTimeoutSeconds = 600
+
+// emitAgentEvent 将引擎统一事件映射为 SSE 事件并写入协议 Writer（writeFrame 自带 Flush）。
+// EventInterrupt 额外登记 broker（供审批 resolve 定位）并发送 tool_approval_required，
+// 不关闭连接、不落库——SSE 保持打开，等待审批续跑。
+func emitAgentEvent(sw *sse.Writer, ev *agent.OutputEvent, fullContent *string, stream *agent.EventStream, broker *agent.InterruptBroker) {
 	switch ev.Type {
+	case agent.EventInterrupt:
+		// 登记中断供 resolve 定位，再发送审批请求（pendingId 仅在 SSE 下发后前端才可见）
+		broker.Register(ev.InterruptID, stream)
+		_ = sw.WriteMessage(sseEvent{
+			ResponseType:   SSEEventToolApprovalRequired,
+			PendingID:      ev.InterruptID,
+			ServiceName:    ev.ServiceName,
+			MCPToolName:    ev.ToolName,
+			ArgsJSON:       ev.ToolArgs,
+			TimeoutSeconds: toolApprovalTimeoutSeconds,
+			RequestedAt:    time.Now().Unix(),
+		})
+	case agent.EventToolApprovalResolved:
+		_ = sw.WriteMessage(sseEvent{
+			ResponseType:  SSEEventToolApprovalResolved,
+			PendingID:     ev.InterruptID,
+			Approved:      ev.Approved,
+			ResolveReason: ev.Reason,
+		})
 	case agent.EventState:
 		_ = sw.WriteMessage(sseEvent{ResponseType: SSEEventState, State: ev.State})
 	case agent.EventStep:
@@ -940,16 +1085,23 @@ func (ctrl *Controller) saveKnowledgeAnswer(ctx context.Context, sessionID, user
 		}
 	}
 
-	_ = ctrl.chatService.SaveAssistantMessage(saveCtx, sessionID, fullContent, references, agentSteps, true, agentDurationMs, len(searchResults) == 0)
+	if _, err := ctrl.chatService.SaveAssistantMessage(saveCtx, sessionID, fullContent, references, agentSteps, true, agentDurationMs, len(searchResults) == 0, "", nil); err != nil {
+		logger.Warnf("[Chat] 保存助手消息失败: %v", err)
+	}
 	// 长期记忆：对话结束后异步提取落图（提取模型跟随当前用户会话的模型配置）
 	ctrl.triggerMemoryStore(saveCtx, userID, sessionID, ctrl.resolveSessionModelID(saveCtx, userID, sessionID), query, fullContent)
 }
 
-// saveAgentAnswer 保存 Agent（smart-reasoning）助手消息。
-// 正常完成与用户主动停止共用：停止路径 ctx 已取消，内部用 WithoutCancel 保证落库不中断。
-func (ctrl *Controller) saveAgentAnswer(ctx context.Context, sessionID, userID uint, query, fullContent string, resp *service.AgentChatResponse, agentStartTime time.Time) {
+// saveAgentAnswer 保存 Agent（smart-reasoning）助手消息，返回落库后的助手消息 DB ID（0 = 未落库）。
+// isCompleted：流是否正常/续写完整结束。用户主动停止时传 false（落库 is_completed=false，供「继续生成」续写），
+// 正常完成/续写完成传 true。停止路径 ctx 已取消，内部用 WithoutCancel 保证落库不中断。
+// 依 resp 区分三种落库形态：
+//   - AppendToMsgID>0（继续生成）：追加到被停止的原助手消息（同一气泡续写）
+//   - ParentMsgID!=nil（重新生成）：新建助手消息并标记父消息
+//   - 其余（首次运行）：新建助手消息
+func (ctrl *Controller) saveAgentAnswer(ctx context.Context, sessionID, userID uint, query, fullContent string, resp *service.AgentChatResponse, agentStartTime time.Time, isCompleted bool) uint {
 	if fullContent == "" {
-		return
+		return 0
 	}
 	saveCtx := context.WithoutCancel(ctx)
 	agentDurationMs := time.Since(agentStartTime).Milliseconds()
@@ -957,10 +1109,37 @@ func (ctrl *Controller) saveAgentAnswer(ctx context.Context, sessionID, userID u
 	// 引用溯源（kb_search 工具收集）+ 步骤记录（事件流自动生成）
 	references := resp.Collector.All()
 	agentSteps := resp.Stream.Steps()
+	isFallback := len(references) == 0
 
-	_ = ctrl.chatService.SaveAssistantMessage(saveCtx, sessionID, fullContent, references, agentSteps, true, agentDurationMs, len(references) == 0)
-	// 长期记忆：对话结束后异步提取落图（提取模型跟随当前用户会话的模型配置）
-	ctrl.triggerMemoryStore(saveCtx, userID, sessionID, ctrl.resolveSessionModelID(saveCtx, userID, sessionID), query, fullContent)
+	if resp.AppendToMsgID > 0 {
+		// 继续生成：追加到原助手消息，不新增气泡、不重复提取长期记忆（完整回答需读回合并结果，暂跳过）
+		if _, err := ctrl.chatService.AppendAssistantMessage(saveCtx, resp.AppendToMsgID, fullContent, references, agentSteps, isCompleted, agentDurationMs, isFallback, resp.CheckPointID); err != nil {
+			logger.Warnf("[Chat] 续写助手消息落库失败: %v", err)
+		}
+		return resp.AppendToMsgID
+	}
+	msg, err := ctrl.chatService.SaveAssistantMessage(saveCtx, sessionID, fullContent, references, agentSteps, isCompleted, agentDurationMs, isFallback, resp.CheckPointID, resp.ParentMsgID)
+	if err != nil {
+		logger.Warnf("[Chat] 保存助手消息失败: %v", err)
+		return 0
+	}
+	// 长期记忆：仅完整结束才提取落图（停止的半截内容不入库，续写完成后由下一次完整消息触发）
+	if isCompleted {
+		ctrl.triggerMemoryStore(saveCtx, userID, sessionID, ctrl.resolveSessionModelID(saveCtx, userID, sessionID), query, fullContent)
+	}
+	return msg.ID
+}
+
+// saveAndEmitAgentAnswer 保存 Agent 助手消息；停止收尾（isCompleted=false）时在连接关闭前补发消息 DB ID，
+// 使前端在停止后仍能拿到真实消息 ID 以「继续生成」。
+func (ctrl *Controller) saveAndEmitAgentAnswer(sw *sse.Writer, ctx context.Context, sessionID, userID uint, query, fullContent string, resp *service.AgentChatResponse, agentStartTime time.Time, isCompleted bool) {
+	msgID := ctrl.saveAgentAnswer(ctx, sessionID, userID, query, fullContent, resp, agentStartTime, isCompleted)
+	if msgID > 0 && !isCompleted {
+		_ = sw.WriteMessage(sseEvent{
+			ResponseType:       SSEEventAssistantMessageID,
+			AssistantMessageID: strconv.FormatUint(uint64(msgID), 10),
+		})
+	}
 }
 
 // triggerMemoryStore 对话结束后异步提取长期记忆并落图（Neo4j 知识图谱）。

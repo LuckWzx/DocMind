@@ -18,13 +18,17 @@
                 <RagPipelineProgress :session="session" :embedded-mode="embeddedMode" />
                 <AgentStreamDisplay v-if="session.isAgentMode" :session="session" :session-id="sessionId"
                     :user-query="userQuery" :rag-mode="true" :follow-up-loading="followUpLoading"
-                    @render-complete-change="emit('render-complete-change', $event)" />
+                    @render-complete-change="emit('render-complete-change', $event)"
+                    @continue-generation="emit('continue-generation')"
+                    @regenerate-generation="emit('regenerate-generation')" />
             </div>
             <template v-else>
                 <docInfo v-if="session.knowledge_references?.length" :session="session"></docInfo>
                 <AgentStreamDisplay :session="session" :session-id="sessionId" :user-query="userQuery"
                     v-if="session.isAgentMode" :follow-up-loading="followUpLoading"
-                    @render-complete-change="emit('render-complete-change', $event)" />
+                    @render-complete-change="emit('render-complete-change', $event)"
+                    @continue-generation="emit('continue-generation')"
+                    @regenerate-generation="emit('regenerate-generation')" />
             </template>
             <deepThink :deepSession="session" v-if="session.showThink && !session.isAgentMode"></deepThink>
         </div>
@@ -119,7 +123,7 @@ const mentionTagIcon = (item) => {
     return 'file';
 };
 
-const emit = defineEmits(['scroll-bottom', 'render-complete-change'])
+const emit = defineEmits(['scroll-bottom', 'render-complete-change', 'continue-generation', 'regenerate-generation'])
 const { t } = useI18n()
 const uiStore = useUIStore();
 let parentMd = ref()

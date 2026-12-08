@@ -20,6 +20,12 @@ const (
 	SSEEventThink = "think"
 	// SSEEventAgentStep 工具步骤事件（agent_steps 逐步推送），ToolName / ToolArgs / ToolResult 携带步骤信息
 	SSEEventAgentStep = "agent_step"
+	// SSEEventToolApprovalRequired 危险工具审批请求事件（HITL），PendingID / ServiceName / MCPToolName / ArgsJSON 携带审批信息
+	SSEEventToolApprovalRequired = "tool_approval_required"
+	// SSEEventToolApprovalResolved 审批已裁决事件，PendingID / Approved / ResolveReason 携带裁决结果
+	SSEEventToolApprovalResolved = "tool_approval_resolved"
+	// SSEEventAssistantMessageID 助手消息 DB ID 事件（停止收尾时补发，供前端「继续/重新生成」定位消息）
+	SSEEventAssistantMessageID = "assistant_message_id"
 )
 
 // sseProtocolEvent SSE 协议层事件名，所有业务事件统一用 message 承载，由 response_type 区分

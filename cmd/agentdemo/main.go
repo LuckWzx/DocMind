@@ -168,7 +168,7 @@ func main() {
 	must(err)
 	chatAgent, err := adk.NewChatModelAgent(ctx, adkCfg)
 	must(err)
-	eng := agent.NewEngine(chatAgent, true)
+	eng := agent.NewEngine(chatAgent, true, nil)
 
 	// 7. 第一轮提问：触发技能（skill 工具） + 真实知识库检索（kb_search）
 	question1 := "帮我用 RAG 优化顾问技能诊断一下：检索效果不佳时应该怎么优化？顺便从知识库检索一下 RAG 优化方案有哪些"

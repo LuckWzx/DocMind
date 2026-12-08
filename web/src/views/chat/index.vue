@@ -87,7 +87,9 @@
                             :user-query="getUserQuery(index)" @scroll-bottom="scrollToBottom"
                             :isFirstEnter="isFirstEnter" :embeddedMode="embeddedMode"
                             :follow-up-loading="Boolean(session.suggestionLoading && !session.suggestionSet?.questions?.length)"
-                            @render-complete-change="(ready) => handleAnswerRenderComplete(session, ready)">
+                            @render-complete-change="(ready) => handleAnswerRenderComplete(session, ready)"
+                            @continue-generation="handleContinueGeneration(session)"
+                            @regenerate-generation="handleRegenerateGeneration(session)">
                         </botmsg>
                         <FollowUpSuggestions v-if="session.answerFullyRendered && !session.suggestionsDismissed"
                             :suggestion-set="session.suggestionSet"
@@ -702,6 +704,49 @@ const handleStopGeneration = () => {
     // 标记当前 assistant 为已结束，避免下一条 query 复用该消息行
     markInFlightAssistantStopped(currentAssistantMessageId.value);
     // 保留 currentAssistantMessageId，Input-field 仍需用它调用 stop API
+};
+
+// 继续生成：对被停止（未完成）的助手消息续写，结果追加到同一气泡。
+const handleContinueGeneration = (session) => {
+    const msgId = session?.id;
+    if (!msgId) {
+        MessagePlugin.error('消息 ID 缺失，无法继续生成');
+        return;
+    }
+    // 恢复到未完成状态并清除 stop 标记，使后续续写事件追加到同一气泡
+    session.is_completed = false;
+    if (Array.isArray(session.agentEventStream)) {
+        session.agentEventStream = session.agentEventStream.filter((e) => e.type !== 'stop');
+    }
+    isReplying.value = true;
+    loading.value = true;
+    currentAssistantMessageId.value = String(msgId);
+    startStream({
+        session_id: session_id.value,
+        query: '',
+        agent_enabled: true,
+        method: 'POST',
+        fullUrl: `/api/v1/messages/${encodeURIComponent(String(msgId))}/continue`,
+    });
+};
+
+// 重新生成：定位该助手消息对应的用户提问，新建助手消息重跑整条。
+const handleRegenerateGeneration = (session) => {
+    const msgId = session?.id;
+    if (!msgId) {
+        MessagePlugin.error('消息 ID 缺失，无法重新生成');
+        return;
+    }
+    prepareForNewOutgoingMessage();
+    isReplying.value = true;
+    loading.value = true;
+    startStream({
+        session_id: session_id.value,
+        query: '',
+        agent_enabled: true,
+        method: 'POST',
+        fullUrl: `/api/v1/messages/${encodeURIComponent(String(msgId))}/regenerate`,
+    });
 };
 
 const sendMsg = async (value, modelId = '', mentionedItems = [], imageFiles = [], attachmentFiles = []) => {

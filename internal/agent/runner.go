@@ -33,6 +33,19 @@ type EventStream struct {
 	cur *entity.AgentStep
 	// 本轮已声明的工具调用（等待结果填充，含声明时间用于耗时统计）
 	pending []*pendingToolCall
+
+	// resumeCh 续跑信号注入通道（危险工具审批中断后，由 InterruptBroker 经 Resume 注入）
+	resumeCh chan resumeSignal
+	// resumeFn 续跑函数：Engine.Run 绑定（闭包捕获 engine + checkpointID），
+	// 供 InterruptBroker.Resolve 触发 resume 时调用
+	resumeFn func(ctx context.Context, targets map[string]any) (*adk.AsyncIterator[*adk.AgentEvent], error)
+}
+
+// resumeSignal 续跑信号：携带新迭代器与审批结果，供展开协程在续跑前回执审批状态
+type resumeSignal struct {
+	iter        *adk.AsyncIterator[*adk.AgentEvent]
+	interruptID string
+	result      *ApprovalResult
 }
 
 // pendingToolCall 待填充结果的工具调用（stepIdx 指向所属步骤，供结果/耗时回填）
@@ -44,9 +57,10 @@ type pendingToolCall struct {
 
 func newEventStream(ctx context.Context, iter *adk.AsyncIterator[*adk.AgentEvent]) *EventStream {
 	s := &EventStream{
-		ch:    make(chan *OutputEvent, 64),
-		steps: entity.AgentSteps{},
-		sm:    *newStateMachine(), // 必须显式初始化，零值 state 会拒绝所有转换
+		ch:       make(chan *OutputEvent, 64),
+		steps:    entity.AgentSteps{},
+		sm:       *newStateMachine(), // 必须显式初始化，零值 state 会拒绝所有转换
+		resumeCh: make(chan resumeSignal, 1),
 	}
 	go s.expand(ctx, iter)
 	return s
@@ -56,6 +70,22 @@ func newEventStream(ctx context.Context, iter *adk.AsyncIterator[*adk.AgentEvent
 func (s *EventStream) Next() (*OutputEvent, bool) {
 	ev, ok := <-s.ch
 	return ev, ok
+}
+
+// Resume 续跑中断的执行：经 resumeFn 获取新迭代器，注入续跑信号唤醒暂停中的展开协程。
+// 展开协程收到信号后先回执 EventToolApprovalResolved（即时反馈审批卡片），再继续展开。
+// targets key = interruptID，value = *ApprovalResult。
+func (s *EventStream) Resume(ctx context.Context, interruptID string, result *ApprovalResult) error {
+	if s.resumeFn == nil {
+		return fmt.Errorf("事件流未绑定续跑函数")
+	}
+	iter, err := s.resumeFn(ctx, map[string]any{interruptID: result})
+	if err != nil {
+		return err
+	}
+	// resumeCh 缓冲 1 且从不关闭：展开协程在每次中断后立即消费，不会阻塞
+	s.resumeCh <- resumeSignal{iter: iter, interruptID: interruptID, result: result}
+	return nil
 }
 
 // Steps 返回本次执行的步骤记录（流结束后调用，用于持久化到 messages.agent_steps）
@@ -92,10 +122,47 @@ func (s *EventStream) expand(ctx context.Context, iter *adk.AsyncIterator[*adk.A
 			s.ch <- &OutputEvent{Type: EventError, Content: event.Err.Error()}
 			return
 		}
-		// 中断语义（规划 3.2.7 ⑤）：Action.Interrupted → cancelled 状态
+		// 中断语义：危险工具审批 → 软暂停（SSE 保持打开），等待 Resume 注入续跑迭代器
 		if event.Action != nil && event.Action.Interrupted != nil {
-			s.emitState(StateCancelled)
-			continue
+			interrupted := event.Action.Interrupted
+			if len(interrupted.InterruptContexts) == 0 {
+				// 无中断上下文（异常）：按取消处理
+				s.emitState(StateCancelled)
+				continue
+			}
+			ic := interrupted.InterruptContexts[0]
+			info, _ := ic.Info.(*ApprovalInfo)
+			toolName := ""
+			argsJSON := ""
+			if info != nil {
+				toolName = info.ToolName
+				argsJSON = info.ArgumentsInJSON
+			}
+			s.emitState(StateInterrupted)
+			s.ch <- &OutputEvent{
+				Type:        EventInterrupt,
+				InterruptID: ic.ID,
+				ToolName:    toolName,
+				ToolArgs:    argsJSON,
+				ServiceName: serviceOf(toolName),
+			}
+			// 软暂停：等待续跑信号（审批 resolve 后由 broker 注入）；ctx 取消则退出
+			select {
+			case sig := <-s.resumeCh:
+				// 回执审批结果（即时反馈前端卡片），再继续展开
+				if sig.result != nil {
+					s.ch <- &OutputEvent{
+						Type:        EventToolApprovalResolved,
+						InterruptID: sig.interruptID,
+						Approved:    sig.result.Approved,
+						Reason:      sig.result.Reason,
+					}
+				}
+				iter = sig.iter
+				continue
+			case <-ctx.Done():
+				return
+			}
 		}
 		if event.Output == nil || event.Output.MessageOutput == nil {
 			continue

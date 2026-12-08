@@ -81,7 +81,7 @@
 
               <!-- MCP tool human approval (issue #1173) -->
               <div v-else-if="event.type === 'tool_approval_required'" class="tool-event">
-                <ToolApprovalCard :pending-id="event.pending_id" :service-name="event.service_name || ''"
+                <ToolApprovalCard :session-id="sessionId" :pending-id="event.pending_id" :service-name="event.service_name || ''"
                   :mcp-tool-name="event.mcp_tool_name || ''" :description="event.description"
                   :args-json="event.args_json" :timeout-seconds="event.timeout_seconds"
                   :requested-at="event.requested_at" :resolved="event.resolved" :approved="event.approved"
@@ -262,7 +262,7 @@
 
             <!-- MCP tool human approval -->
             <div v-else-if="event.type === 'tool_approval_required'" class="tool-event">
-              <ToolApprovalCard :pending-id="event.pending_id" :service-name="event.service_name || ''"
+              <ToolApprovalCard :session-id="sessionId" :pending-id="event.pending_id" :service-name="event.service_name || ''"
                 :mcp-tool-name="event.mcp_tool_name || ''" :description="event.description" :args-json="event.args_json"
                 :timeout-seconds="event.timeout_seconds" :requested-at="event.requested_at" :resolved="event.resolved"
                 :approved="event.approved" :resolve-reason="event.resolve_reason" v-bind="embedAuthProps" />
@@ -315,6 +315,14 @@
                 <t-button size="small" variant="outline" shape="round" @click.stop="handleAddToKnowledge(event)"
                   :title="$t('agent.addToKnowledgeBase')">
                   <t-icon name="bookmark-add" />
+                </t-button>
+                <t-button v-if="wasStopped" size="small" variant="outline" shape="round"
+                  @click.stop="emit('continue-generation')" title="继续生成">
+                  <t-icon name="play-circle" />
+                </t-button>
+                <t-button v-if="wasStopped" size="small" variant="outline" shape="round"
+                  @click.stop="emit('regenerate-generation')" title="重新生成">
+                  <t-icon name="refresh" />
                 </t-button>
                 <t-tooltip v-if="event.is_fallback" :content="$t('chat.fallbackHint')" placement="top">
                   <t-button size="small" variant="outline" shape="round" class="fallback-icon-btn">
@@ -797,6 +805,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (event: 'render-complete-change', ready: boolean): void;
+  (event: 'continue-generation'): void;
+  (event: 'regenerate-generation'): void;
 }>();
 
 const embedAuthProps = computed(() => ({
@@ -1238,6 +1248,14 @@ const isConversationDone = computed(() => {
 const streamingMermaidSvgCache = ref<string | null>(null);
 let streamingMermaidRenderTask: Promise<void> | null = null;
 let streamingMermaidRenderId = 0;
+
+// 该消息是否被用户主动停止（stream 含 stop 事件，或后端落库 is_completed=false）。
+// 停止后才展示「继续/重新生成」。刷新后重载的消息无 stop 事件（前端标记不落库），
+// 用 is_completed=false 兜底识别。
+const wasStopped = computed(() =>
+  eventStream.value.some((e: any) => e.type === 'stop') ||
+  props.session?.is_completed === false,
+);
 
 const activeAnswerMarkdown = computed(() => {
   const stream = eventStream.value;

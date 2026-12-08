@@ -36,8 +36,18 @@ type ChatService interface {
 	ClearSessionMessages(ctx context.Context, sessionID uint, userID uint) error
 	// LoadMessages 加载历史消息
 	LoadMessages(ctx context.Context, sessionID uint, userID uint, limit int, beforeTime *time.Time) ([]*entity.Message, error)
-	// SaveAssistantMessage 保存助手消息
-	SaveAssistantMessage(ctx context.Context, sessionID uint, content string, references []entity.Reference, agentSteps entity.AgentSteps, isCompleted bool, agentDurationMs int64, isFallback bool) error
+	// SaveAssistantMessage 保存助手消息（新建），返回持久化后的消息实体（含自增 ID，供回填 checkpoint）
+	SaveAssistantMessage(ctx context.Context, sessionID uint, content string, references []entity.Reference, agentSteps entity.AgentSteps, isCompleted bool, agentDurationMs int64, isFallback bool, checkpointID string, parentMsgID *uint) (*entity.Message, error)
+	// AppendAssistantMessage 续写助手消息（继续生成）：将 appended 追加到指定消息正文并更新完成状态/断点，
+	// 不新增消息、不递增会话消息数
+	AppendAssistantMessage(ctx context.Context, msgID uint, appended string, references []entity.Reference, agentSteps entity.AgentSteps, isCompleted bool, agentDurationMs int64, isFallback bool, checkpointID string) (*entity.Message, error)
+	// ContinueMessage 继续生成：对一条未完成（被停止）的助手消息续写，返回新的 Agent 事件流。
+	// 会话由消息推导（校验归属），无需调用方传 sessionID
+	ContinueMessage(ctx context.Context, userID uint, msgID uint) (*AgentChatResponse, error)
+	// RegenerateMessage 重新生成：定位该助手消息对应的用户提问，新建助手消息重跑整条
+	RegenerateMessage(ctx context.Context, userID uint, msgID uint) (*AgentChatResponse, error)
+	// ResolveMessageSession 由消息 ID 解析所属会话 ID（校验归属），供 continue/regenerate 在流建立前确定会话
+	ResolveMessageSession(ctx context.Context, msgID uint, userID uint) (uint, error)
 	// ResolveChatModelID 解析会话实际使用的对话模型 ID（长期记忆等模块按当前用户会话模型调用）
 	ResolveChatModelID(ctx context.Context, userID uint, session *entity.Session) string
 	// GenerateSessionTitle 若会话标题仍为默认占位（"新对话"），则用首条用户消息生成标题并落库，返回新标题。已被用户手动重命名的会话不会被覆盖。
@@ -113,9 +123,18 @@ type AgentChatRequest struct {
 
 // AgentChatResponse 智能推理对话响应
 // Stream 由 controller 消费并映射为 SSE 事件；Collector 收集 kb_search 引用（落库数据源）
+// CheckPointID 本次运行的断点 ID，供中断恢复/继续生成复用
 type AgentChatResponse struct {
-	Stream    *agent.EventStream
-	Collector *tools.ResultCollector
+	Stream       *agent.EventStream
+	Collector    *tools.ResultCollector
+	CheckPointID string
+	// 以下字段供继续/重新生成使用（AgentChat 首次运行不填，Query 由首次运行回填为 req.Query）：
+	// Query 本次运行对应的原始用户提问（标题生成 + 长期记忆提取用）
+	// AppendToMsgID 续写目标助手消息 ID（>0 表示把本次流结果追加到该消息，0 = 新建助手消息）
+	// ParentMsgID 重新生成时新助手消息的父消息 ID（指向被重生成的原助手消息）
+	Query         string
+	AppendToMsgID uint
+	ParentMsgID   *uint
 }
 
 // CreateSessionRequest 创建会话请求

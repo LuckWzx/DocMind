@@ -1151,6 +1151,11 @@ export function useChatStreamHandler(options: UseChatStreamHandlerOptions) {
         loading.value = false
         isReplying.value = false
         message.is_completed = true
+        // 后端 complete 事件携带真实助手消息 DB ID，回填供「继续/重新生成」定位
+        if (data.assistant_message_id) {
+          message.id = String(data.assistant_message_id)
+          if (!message.request_id) message.request_id = message.id
+        }
         onReplyComplete?.(String(message.content || ''))
         onTurnComplete?.(message)
         fullContent.value = ''
@@ -1225,6 +1230,25 @@ export function useChatStreamHandler(options: UseChatStreamHandlerOptions) {
       session_id: data.session_id,
       assistant_message_id: data.assistant_message_id,
     })
+
+    if (data.response_type === 'assistant_message_id') {
+      // 停止收尾时后端补发的真实助手消息 DB ID：回填到当前消息，供「继续/重新生成」定位。
+      // 注意：停止按钮触发时 markInFlightAssistantStopped 已把消息标记 is_completed=true，
+      // resolveActiveAssistantMessage 只会匹配到未完成消息，故需回退到「最后一条 assistant」。
+      const msgId = data.assistant_message_id as string | undefined
+      if (msgId) {
+        let msg = resolveActiveAssistantMessage(data)
+        if (!msg) {
+          msg = findLastMessage((item) => item.role === 'assistant')
+        }
+        if (msg) {
+          msg.id = msgId
+          if (!msg.request_id) msg.request_id = msgId
+        }
+        currentAssistantMessageId.value = msgId
+      }
+      return
+    }
 
     if (data.response_type === 'agent_query') {
       if (data.id) {
